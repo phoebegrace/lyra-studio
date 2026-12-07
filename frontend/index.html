@@ -403,7 +403,38 @@ $('generate').onclick=async()=>{
     progress(result.approximate?'Lyrics created with estimated word timing. Review and adjust the timing before exporting.':'Timed lyrics created. You can edit the words below.',100);
   }catch(e){if(e.message!=='Cancelled'){progress('Could not make lyrics: '+e.message,0);$('lyricStatus').classList.add('error')}}
 };
-$('apply').onclick=()=>{const parsed=parseLrc($('lrc').value);if(!parsed.length){status('lyricStatus','Please keep timestamps like [00:12.50] before each line.','error');return}showLyrics(parsed);status('lyricStatus','Your lyric edits are applied.');};
+// Apply edits without throwing away word timing: untouched lines keep their
+// exact word-by-word timing; a line whose start you moved gets a smooth fill
+// from its new start (spread by word length); edited text falls back to the line.
+function mergeEdits(parsed,previous){
+  const sameShape=parsed.length===previous.length;
+  let kept=0,moved=0;
+  const out=parsed.map((p,i)=>{
+    const o=sameShape?previous[i]:null;
+    if(!o||o.text!==p.text||!o.words?.length)return p;
+    if(Math.abs(p.t-o.t)<0.006){kept++;return {...o}}
+    moved++;
+    const next=parsed[i+1]?.t;
+    const oldSpan=Math.max(.3,(Number.isFinite(o.end)?o.end:o.t+2)-o.t);
+    const end=Math.max(p.t+.3,Math.min(Number.isFinite(next)?next-.05:Infinity,p.t+oldSpan));
+    const tokens=p.text.split(/\s+/).filter(Boolean);
+    const weights=tokens.map(w=>Math.max(1,w.replace(/[^\p{L}\p{N}']/gu,'').length));
+    const total=weights.reduce((a,b)=>a+b,0);
+    let cursor=p.t;
+    const words=tokens.map((text,k)=>{const len=(end-p.t)*weights[k]/total;const w={text,start:cursor,end:cursor+len};cursor+=len;return w});
+    return {t:p.t,end,text:p.text,words};
+  });
+  return {out,kept,moved};
+}
+$('apply').onclick=()=>{
+  const parsed=parseLrc($('lrc').value);
+  if(!parsed.length){status('lyricStatus','Please keep timestamps like [00:12.50] before each line.','error');return}
+  const {out,kept,moved}=mergeEdits(parsed,lines);
+  showLyrics(out);
+  status('lyricStatus',kept||moved
+    ?'Edits applied. '+kept+' line'+(kept===1?'':'s')+' kept exact word timing'+(moved?'; '+moved+' moved line'+(moved===1?'':'s')+' now fill smoothly from the new start':'')+'.'
+    :'Your lyric edits are applied.');
+};
 $('lyricImport').onchange=async e=>{const f=e.target.files?.[0];if(f){$('referenceLyrics').value=await f.text();status('alignStatus','Loaded '+f.name)}};
 $('manualFromPaste').onclick=()=>{
   const text=$('referenceLyrics').value.trim();
