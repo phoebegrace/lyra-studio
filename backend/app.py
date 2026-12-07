@@ -29,12 +29,27 @@ MODELS = Path(os.getenv("LYRA_MODEL_DIR", str(ROOT / "models_cache")))
 OUT.mkdir(parents=True, exist_ok=True)
 MODELS.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Lyra Studio separation backend")
-app.add_middleware(
-    CORSMiddleware,
+_cors = dict(
     allow_origins=["https://lyra-studio-ten.vercel.app", "http://localhost:8000"],
     allow_methods=["GET", "POST"],
     allow_headers=["authorization", "content-type"],
 )
+import inspect as _inspect
+if "allow_private_network" in _inspect.signature(CORSMiddleware.__init__).parameters:
+    _cors["allow_private_network"] = True       # newer Starlette answers Chrome's PNA preflight itself
+app.add_middleware(CORSMiddleware, **_cors)
+
+
+@app.middleware("http")
+async def allow_private_network(request, call_next):
+    """Let the hosted Lyrica Studio site reach a Pro sync server running on the
+    user's own computer (Chrome's Private Network Access preflight)."""
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network") == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+
 ACCESS_KEY = os.getenv("LYRA_API_KEY", "")
 SEPARATION_LOCK = BoundedSemaphore(1)
 
@@ -242,6 +257,19 @@ def _run_align_job(job_id: str, audio_path: Path, lyrics: str):
     finally:
         shutil.rmtree(audio_path.parent, ignore_errors=True)
         ALIGN_LOCK.release()
+
+
+if os.getenv("PROSYNC_PREFETCH", "0") in ("1", "true"):
+    # Download the Pro sync models in the background as soon as the server starts.
+    def _prefetch():
+        try:
+            prosync.ensure_model(prosync.CTC_NAME, print)
+            if prosync.crosscheck_enabled():
+                prosync.ensure_model(prosync.PARAKEET_NAME, print)
+            print("Pro sync models ready.", flush=True)
+        except Exception as error:
+            print("Pro sync model download failed (will retry on first job):", error, flush=True)
+    threading.Thread(target=_prefetch, daemon=True).start()
 
 
 @app.post("/api/align")
