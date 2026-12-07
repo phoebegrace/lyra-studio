@@ -36,7 +36,7 @@ SR = 16000
 OVERLAP_FRAMES = 400    # 4 s overlap between chunks (trimmed to 2 s each side)
 LOW_CONF = 0.15         # word confidence below this is "uncertain"
 REVIEW_CONF = 0.08      # line mean confidence below this is flagged for review
-ANCHOR_PENALTY = 8.0    # log-prob cost per frame for singing a pinned word outside its window
+ANCHOR_PENALTY = 400.0  # log-prob cost per frame for singing a pinned word outside its window (near-hard pin)
 SILENCE_DB = -42.0      # vocal quieter than this (after normalisation) counts as silence
 SILENCE_PENALTY = 6.0   # log-prob cost per frame for "singing" a letter during silence
 
@@ -212,12 +212,17 @@ def norm_word(word: str) -> str:
     return re.sub(r"[^a-z']", "", word.lower().replace("’", "'"))
 
 
-def ctc_align(model: CTCModel, lp: np.ndarray, offset: float, lines: list[str], anchors: dict | None = None):
+def ctc_align(model: CTCModel, lp: np.ndarray, offset: float, lines: list[str], anchors: dict | None = None,
+              optional: set | None = None):
     """Viterbi forced alignment. Returns (words, score); each word has line/i/text/start/spike_end/conf.
 
     anchors maps a global word index to a (lo, hi) time window in seconds: the
     word's first token may only be sung inside that window. Anchors come from a
-    second recogniser and stop the alignment wandering through long passages."""
+    second recogniser and stop the alignment wandering through long passages.
+
+    optional is a set of global word indices (ad-libs). Each contiguous run of
+    optional words may be skipped as a whole, for when it is sung over the lead
+    instead of after it; skipped words come back with "skipped": True."""
     words, ids, owner = [], [], []
     for li, line in enumerate(lines):
         for wi, disp in enumerate(line.split()):
@@ -232,12 +237,34 @@ def ctc_align(model: CTCModel, lp: np.ndarray, offset: float, lines: list[str], 
     S = 2 * K + 1
     NEG = -1e30
     blank = model.blank
+    # Skip arcs over optional segments: (source states, target states).
+    skips = []
+    if optional:
+        tok_first, tok_last = {}, {}
+        for k, w in enumerate(owner):
+            tok_first.setdefault(w, k)
+            tok_last[w] = k
+        run_words = []
+        for w in range(len(words) + 1):
+            if w < len(words) and w in optional and w in tok_first:
+                run_words.append(w)
+                continue
+            if run_words:
+                ka, kb = tok_first[run_words[0]], tok_last[run_words[-1]]
+                src = [x for x in (2 * ka - 1, 2 * ka) if x >= 0]          # last token before / blank before
+                dst = [x for x in (2 * kb + 2, 2 * kb + 3) if x < S]       # blank after / first token after
+                skips.append((src, dst, ka == 0, kb == K - 1))
+                run_words = []
     lab = np.array([blank if s % 2 == 0 else ids[s // 2] for s in range(S)])
     skip = np.array([s % 2 == 1 and s >= 3 and ids[s // 2] != ids[s // 2 - 1] for s in range(S)])
     dp = np.full(S, NEG)
     dp[0] = lp[0, blank]
     dp[1] = lp[0, ids[0]]
-    back = np.zeros((T, S), dtype=np.int8)
+    for src, dst, at_start, _ in skips:                 # a song may open with a skippable ad-lib
+        if at_start:
+            for d in dst:
+                dp[d] = max(dp[d], lp[0, blank if d % 2 == 0 else ids[d // 2]])
+    back = np.zeros((T, S), dtype=np.int32)
     neg1, neg2 = np.array([NEG]), np.array([NEG, NEG])
     a_states, a_lo, a_hi = [], [], []
     if anchors:
@@ -256,11 +283,24 @@ def ctc_align(model: CTCModel, lp: np.ndarray, offset: float, lines: list[str], 
     for t in range(1, T):
         cand = np.stack([dp, np.concatenate([neg1, dp[:-1]]), np.where(skip, np.concatenate([neg2, dp[:-2]]), NEG)])
         back[t] = cand.argmax(0)
-        dp = cand.max(0) + lp[t, lab]
+        best = cand.max(0)
+        for src, dst, _, _ in skips:
+            sbest = max(src, key=lambda x: dp[x]) if src else None
+            if sbest is None:
+                continue
+            for d in dst:
+                if dp[sbest] > best[d]:
+                    best[d] = dp[sbest]
+                    back[t, d] = d - sbest
+        dp = best + lp[t, lab]
         if a_states.size:
             dp[a_states[(t < a_lo) | (t > a_hi)]] -= ANCHOR_PENALTY
-    s = S - 1 if dp[S - 1] > dp[S - 2] else S - 2
-    score = float(max(dp[S - 1], dp[S - 2]))
+    finals = [S - 1, S - 2]
+    for src, _, _, at_end in skips:                    # may end on a skippable trailing ad-lib
+        if at_end:
+            finals += src
+    s = max(finals, key=lambda x: dp[x])
+    score = float(dp[s])
     path = np.zeros(T, dtype=np.int64)
     for t in range(T - 1, -1, -1):
         path[t] = s
@@ -275,13 +315,18 @@ def ctc_align(model: CTCModel, lp: np.ndarray, offset: float, lines: list[str], 
     out = []
     prev_t = 0
     for k, (li, wi, disp, has) in enumerate(words):
+        skipped = bool(optional) and k in optional and k not in first and has
         if k in first:
             st, en, c = first[k], last[k] + 1, float(np.mean(conf[k]))
-        else:                                          # e.g. a token with no letters ("—")
+        else:                                          # skipped ad-lib, or a token with no letters ("—")
             st, en, c = prev_t, prev_t + 1, 0.0
-        prev_t = st
-        out.append({"line": li, "i": wi, "text": disp, "start": round(offset + st * FRAME, 3),
-                    "spike_end": round(offset + en * FRAME, 3), "conf": round(c, 3)})
+        if not skipped:
+            prev_t = st
+        item = {"line": li, "i": wi, "text": disp, "start": round(offset + st * FRAME, 3),
+                "spike_end": round(offset + en * FRAME, 3), "conf": round(c, 3)}
+        if skipped:
+            item["skipped"] = True
+        out.append(item)
     return out, score
 
 
@@ -338,6 +383,21 @@ def find_anchors(lines: list[str], heard: list[dict], window: float = 0.4) -> di
     return anchors
 
 
+def split_adlibs(line: str):
+    """Return (lead_indices, adlib_indices) for the words of a lyric line.
+    Words inside (parentheses) are ad-libs / background vocals, often sung over
+    the lead, so they are timed separately. A line that is only an ad-lib is
+    treated as a lead line (nothing is sung over it)."""
+    lead, side, depth = [], [], 0
+    for i, token in enumerate(line.split()):
+        opens, closes = token.count("("), token.count(")")
+        (side if depth > 0 or opens > 0 else lead).append(i)
+        depth = max(0, depth + opens - closes)
+    if not lead:
+        return side, []
+    return lead, side
+
+
 # ---------------------------------------------------------------- pipeline
 def parse_lyrics(text: str) -> list[str]:
     out = []
@@ -364,14 +424,17 @@ def run(audio_path: str | Path, lyrics_text: str, progress=None) -> dict:
             _ctc = CTCModel(ensure_model(CTC_NAME, progress))
     model = _ctc
     lp = model.logprobs(audio, progress)
+    split = [split_adlibs(line) for line in lines]
+    lead_lines = [" ".join(line.split()[i] for i in lead) for line, (lead, _) in zip(lines, split)]
     heard: list[dict] = []
     anchors: dict = {}
+    adlib_anchors: dict = {}
     if crosscheck_enabled():
         try:
             heard = parakeet_words(audio, progress)
-            anchors = find_anchors(lines, heard)
+            anchors = find_anchors(lines, heard)      # full lyrics, in singing order
         except Exception:
-            heard, anchors = [], {}
+            heard, anchors, adlib_anchors = [], {}, {}
     if progress:
         progress("Aligning every word to the singing…", 86)
     # Discourage placing letters where the vocal is silent (quiet intros/outros).
@@ -382,37 +445,53 @@ def run(audio_path: str | Path, lyrics_text: str, progress=None) -> dict:
     letters = np.ones(lp.shape[1], dtype=bool)
     letters[model.blank] = False
     lp_guided[np.ix_(silent, letters)] -= SILENCE_PENALTY
+    quiet = np.zeros(lp.shape[0], dtype=bool)
+    quiet[: min(len(db40), lp.shape[0])] = db40[: lp.shape[0]] < -50     # near silence: very unlikely sung
+    lp_guided[np.ix_(quiet, letters)] -= 400.0            # >30 dB below the singing: not sung
     dead = np.zeros(lp.shape[0], dtype=bool)
     dead[: min(len(db40), lp.shape[0])] = db40[: lp.shape[0]] < -70     # digital silence: never sung
     lp_guided[np.ix_(dead, letters)] -= 40.0
-    words, _ = ctc_align(model, lp_guided, 0.0, lines, anchors)
+    flat = [(li, wi) for li, line in enumerate(lines) for wi in range(len(line.split()))]
+    optional = {k for k, (li, wi) in enumerate(flat) if wi in split[li][1]}
+    words, _ = ctc_align(model, lp_guided, 0.0, lines, anchors, optional)
+    adlib_anchors: dict = {}
+    for k, window in anchors.items():                 # pins on ad-libs guide their own re-timing
+        li, wi = flat[k]
+        if wi in split[li][1]:
+            adlib_anchors.setdefault(li, {})[split[li][1].index(wi)] = window
 
     by_line: dict[int, list[dict]] = {}
     for w in words:
+        if w["i"] in split[w["line"]][1]:
+            w["adlib"] = True
         by_line.setdefault(w["line"], []).append(w)
 
     # Re-align weak lines on their own, between confident neighbours.
     def mean_conf(li):
-        ws = by_line.get(li, [])
+        ws = [w for w in by_line.get(li, []) if not w.get("adlib")]
         return float(np.mean([w["conf"] for w in ws])) if ws else 0.0
     for li in range(len(lines)):
         if mean_conf(li) >= REVIEW_CONF:
             continue
-        lo = by_line[li - 1][-1]["spike_end"] if li > 0 else 0.0
-        hi = by_line[li + 1][0]["start"] if li + 1 < len(lines) else duration
+        prev_lead = [w for w in by_line.get(li - 1, []) if not w.get("adlib")]
+        next_lead = [w for w in by_line.get(li + 1, []) if not w.get("adlib")]
+        lo = prev_lead[-1]["spike_end"] if prev_lead else 0.0
+        hi = next_lead[0]["start"] if next_lead else duration
         if hi - lo < 0.4:
             continue
         a, b = int(lo / FRAME), int(hi / FRAME)
-        local, _ = ctc_align(model, lp[a:b], a * FRAME, [lines[li]])
+        local, _ = ctc_align(model, lp[a:b], a * FRAME, [lead_lines[li]])
         if local and np.mean([w["conf"] for w in local]) > mean_conf(li):
             for w in local:
                 w["line"] = li
-            by_line[li] = local
+                w["i"] = split[li][0][w["i"]]
+            by_line[li] = local + [w for w in by_line[li] if w.get("adlib")]
 
     # Cross-check low-confidence words with a second model.
     corrected = 0
     if heard:
-        for li, ws in by_line.items():
+        for li, ws_all in by_line.items():
+            ws = sorted([w for w in ws_all if not w.get("adlib")], key=lambda w: w["i"])
             for j, w in enumerate(ws):
                 if w["conf"] >= LOW_CONF:
                     continue
@@ -428,6 +507,23 @@ def run(audio_path: str | Path, lyrics_text: str, progress=None) -> dict:
                     w["conf"] = max(w["conf"], LOW_CONF)
                     corrected += 1
 
+    # Ad-libs the aligner skipped were sung over the lead: time them on their own,
+    # inside the window from the line's first lead word to just after the next line starts.
+    for li, (lead, side) in enumerate(split):
+        skipped = [w for w in by_line[li] if w.get("adlib") and w.get("skipped")]
+        if not skipped:
+            continue
+        lead_ws = [w for w in by_line[li] if not w.get("adlib")]
+        next_lead = [w for w in by_line.get(li + 1, []) if not w.get("adlib")]
+        lo = lead_ws[0]["start"] if lead_ws else 0.0
+        hi = next_lead[0]["start"] + 1.5 if next_lead else min(duration, lo + 12)
+        a, b = int(lo / FRAME), max(int(lo / FRAME) + 2, int(hi / FRAME))
+        text = " ".join(lines[li].split()[i] for i in side)
+        local, _ = ctc_align(model, lp_guided[a:b], a * FRAME, [text], adlib_anchors.get(li))
+        for w in local:
+            w["line"], w["i"], w["adlib"] = li, side[w["i"]], True
+        by_line[li] = lead_ws + local
+
     if progress:
         progress("Measuring where each word ends…", 90)
     db = loudness_db(audio)
@@ -441,32 +537,42 @@ def run(audio_path: str | Path, lyrics_text: str, progress=None) -> dict:
 
     out_lines, review = [], []
     for li in range(len(lines)):
-        ws = sorted(by_line[li], key=lambda w: w["i"])
-        for a, b in zip(ws, ws[1:]):                    # keep word order strictly increasing
-            if b["start"] <= a["start"]:
-                b["start"] = round(a["start"] + 0.05, 3)
-        nxt = by_line[li + 1][0]["start"] if li + 1 < len(lines) else duration
-        nxt = min(nxt, ws[-1]["start"] + 6.0)
-        items = []
-        for j, w in enumerate(ws):
-            limit = ws[j + 1]["start"] if j + 1 < len(ws) else nxt - 0.05
-            end = max(w["start"] + 0.12, voice_off(w["start"] + 0.15, max(limit, w["start"] + 0.2)))
-            if j + 1 < len(ws):
-                end = min(end, ws[j + 1]["start"])
-            items.append({"text": lines[li].split()[j], "start": round(w["start"], 2),
-                          "end": round(end, 2), "conf": round(w["conf"], 2)})
+        display = lines[li].split()
+        nxt_line = (min(w["start"] for w in by_line[li + 1] if not w.get("adlib"))
+                    if li + 1 < len(lines) else duration)
+        timed = {}
+        for group in (False, True):                     # lead words, then ad-libs
+            ws = sorted([w for w in by_line[li] if bool(w.get("adlib")) == group], key=lambda w: w["i"])
+            if not ws:
+                continue
+            for a, b in zip(ws, ws[1:]):                # keep word order strictly increasing
+                if b["start"] <= a["start"]:
+                    b["start"] = round(a["start"] + 0.05, 3)
+            nxt = nxt_line if not group else max(nxt_line, ws[-1]["start"] + 0.3) + 1.5
+            nxt = min(nxt, ws[-1]["start"] + 6.0)
+            for j, w in enumerate(ws):
+                limit = ws[j + 1]["start"] if j + 1 < len(ws) else nxt - 0.05
+                end = max(w["start"] + 0.12, voice_off(w["start"] + 0.15, max(limit, w["start"] + 0.2)))
+                if j + 1 < len(ws):
+                    end = min(end, ws[j + 1]["start"])
+                timed[w["i"]] = {"text": display[w["i"]], "start": round(w["start"], 2),
+                                 "end": round(end, 2), "conf": round(w["conf"], 2)}
+        items = [timed[i] for i in range(len(display))]
+        ws = sorted([w for w in by_line[li] if not w.get("adlib")], key=lambda w: w["i"])
         # A long silence inside one line usually means a word was parked in the
         # wrong phrase: flag it for review.
-        split = any(b["start"] - a["start"] > 1.0 and voice_off(a["start"] + 0.15, b["start"]) < b["start"] - 0.6
+        gap_split = any(b["start"] - a["start"] > 1.0 and voice_off(a["start"] + 0.15, b["start"]) < b["start"] - 0.6
                     for a, b in zip(ws, ws[1:]))
-        flagged = float(np.mean([w["conf"] for w in ws])) < REVIEW_CONF or split
+        flagged = float(np.mean([w["conf"] for w in ws])) < REVIEW_CONF or gap_split
         if flagged:
             review.append(li)
-        out_lines.append({"t": items[0]["start"], "end": items[-1]["end"], "text": lines[li],
-                          "words": items, "review": flagged})
+        out_lines.append({"t": min(w["start"] for w in items), "end": max(w["end"] for w in items),
+                          "text": lines[li], "words": items, "review": flagged})
     for a, b in zip(out_lines, out_lines[1:]):           # lines strictly in order
         if b["t"] <= a["t"]:
-            b["t"] = b["words"][0]["start"] = round(a["t"] + 0.05, 2)
+            b["t"] = round(a["t"] + 0.05, 2)
+            first = min(b["words"], key=lambda w: w["start"])
+            first["start"] = max(first["start"], b["t"])
     if progress:
         progress("Done", 100)
     return {"lines": out_lines, "review": review, "uncertain": len(review),
