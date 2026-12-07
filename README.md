@@ -86,3 +86,24 @@ filesystem and can disappear on redeployment.
 - **Fast fill:** each word's colour sweep takes at most 0.5 s (55% of its sung length), so held notes don't crawl.
 - **Default fill colour:** deep violet `#8b5cf6`, leading the vocal by 0.12 s (both adjustable in the editor).
 - **Ad-libs:** words inside (parentheses) are drawn as a smaller, softer row under the main lyric with their own fill colour (default pink `#ff8fc7`, adjustable). A line that is only an ad-lib stays small and centred.
+
+### Pro sync (server-side word timing)
+
+**Pro sync (best timing)** in step 02 sends your vocals file and lyrics to the Lyrica backend and returns word-level timing:
+
+1. CTC forced alignment of your exact lyrics with NeMo conformer-large (English and phonetically spelled languages such as Tagalog).
+2. Parakeet TDT 0.6b listens independently; runs of words it clearly hears pin the alignment (full profile).
+3. Silence-aware: words are never placed in silent stretches, and weak lines are re-aligned on their own.
+4. Word ends come from the vocal's loudness, so the fill matches how long each word is held.
+5. Lines that still look uncertain are listed for review.
+
+Measured against hand-checked timings on three songs: 95–99% of words within 0.2 s.
+
+**Setup on Railway**
+
+- Set `LYRA_API_KEY` (the same key you enter in the app under *Pro sync server*, with the server address).
+- Models (~1.3 GB) download from the sherpa-onnx GitHub releases on the first job; attach a volume and set `LYRA_MODEL_DIR` to it so they survive redeploys.
+- Memory picks the profile automatically (`PROSYNC_PROFILE=full|lite` overrides):
+  - **full** (≥ 3 GB RAM): best accuracy, ~1.9 GB peak.
+  - **lite** (smaller plans, e.g. 1 GB): int8 model, no Parakeet cross-check, ~0.55 GB peak.
+- Endpoints: `POST /api/align` (multipart `file`, `lyrics`) starts a job; `GET /api/align/{job}` reports progress and the result.

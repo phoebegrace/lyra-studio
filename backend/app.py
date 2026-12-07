@@ -12,12 +12,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Header
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+
+import prosync
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = Path(os.getenv("LYRA_OUTPUT_DIR", str(ROOT / "outputs")))
@@ -81,7 +85,8 @@ def health():
     """Advertise availability without claiming that model weights are installed."""
     available_bytes = memory_limit_bytes()
     suitable = available_bytes is None or available_bytes >= MIN_MEMORY_BYTES
-    return {"service": "lyra-stems", "status": "ready" if suitable else "insufficient_memory", "available_presets": list(PRESETS), "memory_limit_gb": round(available_bytes / 1024**3, 1) if available_bytes else None, "min_recommended_memory_gb": 6}
+    return {"service": "lyra-stems", "status": "ready" if suitable else "insufficient_memory", "available_presets": list(PRESETS), "memory_limit_gb": round(available_bytes / 1024**3, 1) if available_bytes else None, "min_recommended_memory_gb": 6,
+            "prosync": {"available": True, "profile": prosync.profile()["name"]}}
 
 
 def select_stems(folder: Path):
@@ -200,6 +205,84 @@ def download(job: str, stem: str, authorization: str | None = Header(None)):
     if not path.is_file():
         raise HTTPException(404, "Audio file not found")
     return FileResponse(path, media_type="audio/wav", filename=stem + ".wav")
+
+
+# ------------------------------------------------------------------ Pro sync
+# Word-level lyric timing runs as a background job so long songs never hit
+# request timeouts: POST /api/align starts it, GET /api/align/{job} polls it.
+ALIGN_LOCK = BoundedSemaphore(1)
+ALIGN_JOBS: dict[str, dict] = {}
+ALIGN_JOB_TTL = 3600
+MAX_LYRICS_CHARS = 20000
+
+
+def _prune_align_jobs():
+    now = time.time()
+    for key in [k for k, v in ALIGN_JOBS.items() if now - v["created"] > ALIGN_JOB_TTL and v["status"] != "running"]:
+        ALIGN_JOBS.pop(key, None)
+
+
+def _run_align_job(job_id: str, audio_path: Path, lyrics: str):
+    job = ALIGN_JOBS[job_id]
+
+    def progress(message, percent=None):
+        job["message"] = message
+        if percent is not None:
+            job["progress"] = round(float(percent), 1)
+
+    try:
+        job["result"] = prosync.run(audio_path, lyrics, progress)
+        job["status"] = "done"
+        job["progress"] = 100
+        job["message"] = "Done"
+    except ValueError as error:
+        job["status"], job["error"] = "error", str(error)
+    except Exception as error:  # report, never crash the worker
+        job["status"], job["error"] = "error", "Pro sync failed: " + str(error)[:400]
+    finally:
+        shutil.rmtree(audio_path.parent, ignore_errors=True)
+        ALIGN_LOCK.release()
+
+
+@app.post("/api/align")
+async def align(file: UploadFile = File(...), lyrics: str = Form(...), authorization: str | None = Header(None)):
+    """Start a Pro sync job for a vocal file (vocals-only works best) and its lyrics."""
+    check_access(authorization)
+    _prune_align_jobs()
+    extension = Path(file.filename or "").suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(400, "Supported formats are WAV, MP3, M4A, FLAC and OGG.")
+    if not lyrics.strip() or len(lyrics) > MAX_LYRICS_CHARS:
+        raise HTTPException(400, "Paste the lyrics (one sung phrase per line, up to 20,000 characters).")
+    if not ALIGN_LOCK.acquire(blocking=False):
+        raise HTTPException(429, "A Pro sync job is already running. Try again in a minute.")
+    temp = Path(tempfile.mkdtemp(prefix="prosync-"))
+    try:
+        incoming = temp / ("vocal" + extension)
+        size = 0
+        with incoming.open("wb") as target:
+            while part := await file.read(1024 * 1024):
+                size += len(part)
+                if size > MAX_BYTES:
+                    raise HTTPException(413, "Audio is larger than 100 MB.")
+                target.write(part)
+    except BaseException:
+        shutil.rmtree(temp, ignore_errors=True)
+        ALIGN_LOCK.release()
+        raise
+    job_id = uuid.uuid4().hex
+    ALIGN_JOBS[job_id] = {"status": "running", "progress": 0, "message": "Starting Pro sync…", "created": time.time()}
+    threading.Thread(target=_run_align_job, args=(job_id, incoming, lyrics), daemon=True).start()
+    return {"job": job_id, "profile": prosync.profile()["name"]}
+
+
+@app.get("/api/align/{job}")
+def align_status(job: str, authorization: str | None = Header(None)):
+    check_access(authorization)
+    if not SAFE_ID.fullmatch(job) or job not in ALIGN_JOBS:
+        raise HTTPException(404, "Pro sync job not found (jobs expire after an hour).")
+    data = ALIGN_JOBS[job]
+    return {key: data[key] for key in ("status", "progress", "message", "result", "error") if key in data}
 
 
 if (ROOT / "frontend").is_dir():

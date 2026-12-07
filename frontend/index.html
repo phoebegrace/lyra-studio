@@ -125,6 +125,13 @@ details p{font-size:12px;color:#81889b;line-height:1.55}
         <p>Paste your correct English lyrics. The CTC AI aligns both the lyric lines and individual words to the vocals, so the karaoke color follows detected singing.</p>
         <label class="field">Your lyrics<textarea id="referenceLyrics" spellcheck="false" placeholder="Paste your lyrics here, one line per phrase"></textarea></label>
         <div class="row"><input id="lyricImport" type="file" accept=".txt,.lrc,.srt"><button class="btn" id="forcedAlign">Auto-sync lyrics to vocals (AI)</button><button class="btn secondary" id="align">Whisper sync (older)</button><button class="btn secondary" id="manualFromPaste">Manual sync</button></div>
+        <div class="row" style="margin-top:10px"><button class="btn" id="proSync">Pro sync (best timing)</button></div>
+        <p class="detail" style="margin-top:7px">Pro sync runs on your Lyrica server: a second speech model double-checks every word, pins the timing, and measures where each word really ends. Works for English and Tagalog. Use a vocals-only file for the best result. Lines that need a quick look are listed when it finishes.</p>
+        <details style="margin-top:6px"><summary>Pro sync server</summary>
+          <label class="field">Server address<input id="proSyncUrl" type="url" placeholder="https://your-lyrica-server.up.railway.app" autocomplete="off"></label>
+          <label class="field">Access key<input id="proSyncKey" type="password" placeholder="LYRA_API_KEY from Railway" autocomplete="off"></label>
+          <p class="detail">Saved in this browser only.</p>
+        </details>
         <p class="detail" style="margin-top:7px">English lyrics only for this new aligner. The first run downloads an approximately 95 MB model to your browser; it may take time on a MacBook. AI also creates word-level color timing. Sung vocals can be difficult to align; check any low-confidence lines before exporting.</p>
         <p id="alignStatus"></p>
       </details>
@@ -407,6 +414,71 @@ $('manualFromPaste').onclick=()=>{
   showLyrics(cues.map(cue=>({t:Number.isFinite(cue.t)?cue.t:0,text:cue.text})));
   status('alignStatus','Manual sync opened. Each tap sets the exact start of the next line.');
   $('startSync').click();
+};
+// ---------------------------------------------------------------- Pro sync
+const proStore={get:k=>{try{return localStorage.getItem(k)||''}catch{return ''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
+$('proSyncUrl').value=proStore.get('lyrica.prosync.url');
+$('proSyncKey').value=proStore.get('lyrica.prosync.key');
+$('proSyncUrl').addEventListener('change',()=>proStore.set('lyrica.prosync.url',$('proSyncUrl').value.trim()));
+$('proSyncKey').addEventListener('change',()=>proStore.set('lyrica.prosync.key',$('proSyncKey').value.trim()));
+const proButtons=on=>{['generate','align','forcedAlign','proSync'].forEach(id=>$(id).disabled=on);$('cancel').disabled=!on};
+$('proSync').onclick=async()=>{
+  const text=$('referenceLyrics').value.trim();
+  if(!text){status('alignStatus','Paste your lyrics first, one sung phrase per line.','error');return}
+  if(!vocals){status('alignStatus','Add your vocals file in step 1 first (vocals-only works best).','error');return}
+  const base=$('proSyncUrl').value.trim().replace(/\/+$/,''),key=$('proSyncKey').value.trim();
+  if(!/^https?:\/\//.test(base)||!key){
+    status('alignStatus','Open "Pro sync server" below and add your Lyrica server address and access key.','error');
+    $('proSyncUrl').closest('details').open=true;return;
+  }
+  proStore.set('lyrica.prosync.url',base);proStore.set('lyrica.prosync.key',key);
+  const cues=LyraAlignment.parseLyrics(text);
+  if(!cues.length){status('alignStatus','No valid lyrics found. Paste one line per phrase.','error');return}
+  if(busy){status('alignStatus','A sync is already running. Cancel it first.','error');return}
+  const job=++epoch;busy=true;proButtons(true);
+  let cancelled=false;jobReject=()=>{cancelled=true};
+  const headers={Authorization:'Bearer '+key};
+  const failText=async response=>{try{const j=await response.json();return j.detail||response.statusText}catch{return response.statusText}};
+  try{
+    progress('Uploading your vocals to Pro sync…',1);
+    const form=new FormData();
+    form.append('file',vocals,vocals.name||'vocals.wav');
+    form.append('lyrics',cues.map(c=>c.text).join('\n'));
+    const started=await fetch(base+'/api/align',{method:'POST',headers,body:form});
+    if(!started.ok)throw Error(await failText(started));
+    const {job:id}=await started.json();
+    let state;
+    for(;;){
+      await new Promise(r=>setTimeout(r,1500));
+      if(cancelled||job!==epoch)throw Error('Cancelled');
+      const poll=await fetch(base+'/api/align/'+id,{headers});
+      if(!poll.ok)throw Error(await failText(poll));
+      state=await poll.json();
+      if(state.status==='running'){progress(state.message||'Working…',state.progress);continue}
+      break;
+    }
+    if(state.status!=='done')throw Error(state.error||'Pro sync did not finish.');
+    const result=state.result;
+    const timed=result.lines.map(l=>({t:l.t,end:l.end,text:l.text,words:l.words.map(w=>({text:w.text,start:w.start,end:w.end}))}));
+    if(timed.length!==cues.length)throw Error('Pro sync returned a different number of lines.');
+    showLyrics(timed);
+    const review=result.review||[];
+    const detail=review.length
+      ? 'Pro sync finished. Please check '+(review.length===1?'line ':'lines ')+review.map(i=>i+1).join(', ')+' in the preview: '+review.slice(0,3).map(i=>'“'+timed[i].text+'”').join(', ')+(review.length>3?'…':'')
+      : 'Pro sync finished: every word is timed and nothing needs review. Check the preview, then export.';
+    progress(detail,100);status('alignStatus',detail,review.length?'error':undefined);
+    $('lyricEditor').scrollIntoView({behavior:'smooth',block:'start'});
+  }catch(error){
+    if(error.message!=='Cancelled'){
+      const msg=/Failed to fetch|NetworkError|Load failed/.test(error.message)
+        ?'Could not reach your Lyrica server. Check the address, and that the server is running and allows this site.'
+        :error.message;
+      status('alignStatus','Pro sync could not finish: '+msg,'error');
+      progress('Pro sync stopped. Your existing lyric timing was not replaced.',0);
+    }else progress('Cancelled. You can start again.',0);
+  }finally{
+    jobReject=null;busy=false;proButtons(false);
+  }
 };
 $('forcedAlign').onclick=async()=>{
   const text=$('referenceLyrics').value.trim();
