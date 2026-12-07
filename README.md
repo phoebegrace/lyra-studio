@@ -80,3 +80,9 @@ do not expose your key or distribute the endpoint. There is currently no job
 queue, progress polling, automatic cleanup, durable storage, or usage quota.
 Railway resources may incur costs even when idle. Files are stored on an ephemeral
 filesystem and can disappear on redeployment.
+
+### Karaoke styling
+
+- **Fast fill:** each word's colour sweep takes at most 0.5 s (55% of its sung length), so held notes don't crawl.
+- **Default fill colour:** deep violet `#8b5cf6`, leading the vocal by 0.12 s (both adjustable in the editor).
+- **Ad-libs:** words inside (parentheses) are drawn as a smaller, softer row under the main lyric with their own fill colour (default pink `#ff8fc7`, adjustable). A line that is only an ad-lib stays small and centred.

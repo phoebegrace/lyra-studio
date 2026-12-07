@@ -163,7 +163,7 @@ function draw(ctx,w,h,time,lines,options={}){
   const fade=.3;
   const intro=Math.max(0,Number(options.countdown)||0);
   const rowY=[278,458];
-  const syncColor=options.highlight||'#c9b8ff',delay=Number(options.highlightDelay)||0;
+  const syncColor=options.highlight||'#8b5cf6',delay=Number(options.highlightDelay)||0;
   const finalIndex=lines.length-1;
   const finalEnd=getEnd(finalIndex);
   const finalStart=lines[finalIndex].t;
@@ -313,60 +313,104 @@ function draw(ctx,w,h,time,lines,options={}){
     }
   }
 
+  // Ad-libs: words inside (parentheses) are background vocals. They get their
+  // own smaller row under the main lyric, softer white, and a separate fill
+  // colour, so the lead line always reads first.
+  const adlibColor=options.adlibHighlight||'#ff8fc7';
+  const ADLIB_SCALE=.62;
+  // Fast fill: a word's colour sweep takes at most this long, even when the
+  // note is held, so the highlight feels snappy instead of crawling.
+  const FILL_SHARE=.55,FILL_MIN=.12,FILL_MAX=Number.isFinite(options.fillMax)?options.fillMax:.5;
+  function splitWords(text){
+    const out=[];let depth=0;
+    String(text||'').trim().split(/\s+/).filter(Boolean).forEach((token,index)=>{
+      const opens=(token.match(/\(/g)||[]).length,closes=(token.match(/\)/g)||[]).length;
+      const adlib=depth>0||opens>0;
+      depth=Math.max(0,depth+opens-closes);
+      out.push({text:token,index,adlib});
+    });
+    return out;
+  }
+  function drawRow(row,y,fontSize,line,allWords,end,isCurrent,isFinished,adlib){
+    ctx.font='750 '+fontSize+'px Inter,Arial,sans-serif';
+    const gap=ctx.measureText(' ').width;
+    const widths=row.map(word=>ctx.measureText(word.text).width);
+    const total=widths.reduce((n,v)=>n+v,0)+(row.length-1)*gap;
+    let x=640-total/2;
+    for(let j=0;j<row.length;j++){
+      const word=row[j],width=widths[j];
+      ctx.fillStyle=isFinished?(adlib?'rgba(255,255,255,.30)':'rgba(255,255,255,.40)')
+        :(adlib?'rgba(255,255,255,.72)':'#fff');
+      ctx.shadowColor='rgba(0,0,0,.8)';ctx.shadowBlur=adlib?8:12;
+      ctx.fillText(word.text,x,y);
+      if(isCurrent){
+        const exact=line.words?.[word.index],hasExact=Number.isFinite(exact?.start);
+        const from=hasExact?exact.start:line.t+(end-line.t)*word.index/allWords.length;
+        const to=hasExact
+          ? (Number.isFinite(exact.end)&&exact.end>from?exact.end:(line.words?.[word.index+1]?.start??end))
+          : line.t+(end-line.t)*(word.index+1)/allWords.length;
+        // One-letter sung words (especially "I" and "a") can be assigned
+        // near-zero acoustic spans. Light them at their detected onset and
+        // finish the reveal promptly instead of requiring an invisible sweep.
+        const tinyWord=/^[A-Za-z]$/.test(word.text.replace(/[“”"'.,!?()]/g,''));
+        const revealStart=tinyWord?Math.max(line.t,from-.035):from;
+        const span=Math.max(.08,to-from);
+        const revealLength=tinyWord?.045
+          :(hasExact?Math.min(FILL_MAX,Math.max(FILL_MIN,span*FILL_SHARE)):span);
+        const amount=Math.max(0,Math.min(1,(t-delay-revealStart)/revealLength));
+        if(amount>0){
+          ctx.save();ctx.beginPath();
+          ctx.rect(x-2,y-fontSize*.7,(width+4)*amount,fontSize*1.4);ctx.clip();
+          ctx.fillStyle=adlib?adlibColor:syncColor;
+          ctx.shadowColor='rgba(0,0,0,.55)';ctx.shadowBlur=adlib?6:10;
+          ctx.fillText(word.text,x,y);ctx.restore();
+        }
+      }
+      x+=width+gap;
+    }
+  }
   for(const item of visible){
     const {line,absolute,slot:p,opacity,solo}=item;
+    const words=splitWords(line.text);
+    if(!words.length)continue;
     ctx.save();ctx.globalAlpha=opacity;
-    const raw=String(line.text||'').trim().split(/\s+/).filter(Boolean);
-    if(!raw.length)continue;
-    const words=raw.map((text,index)=>({text,index}));
-    let fontSize=52,rows=null;
-    for(;fontSize>=16;fontSize-=2){
-      ctx.font='750 '+fontSize+'px Inter,Arial,sans-serif';
-      rows=lyricRows(ctx,words,1100);
-      if(rows)break;
-    }
-    // Very long unbroken tokens: keep a single line rather than displaying
-    // a lonely last word in a narrow column.
-    if(!rows)rows=[words];
-    const lead=fontSize*1.18;
-    const middle=solo?368:rowY[p],firstY=middle-(rows.length-1)*lead/2;
+    const main=words.filter(w=>!w.adlib),side=words.filter(w=>w.adlib);
+    const onlyAdlib=!main.length;
     const end=getEnd(absolute);
     const isCurrent=t>=line.t&&t<end&&intro===0;
     const isFinished=t>=end;
     ctx.textAlign='left';ctx.textBaseline='middle';
-    for(let r=0;r<rows.length;r++){
-      const row=rows[r],gap=ctx.measureText(' ').width;
-      const widths=row.map(word=>ctx.measureText(word.text).width);
-      const total=widths.reduce((n,v)=>n+v,0)+(row.length-1)*gap;
-      let x=640-total/2,y=firstY+r*lead;
-      for(let j=0;j<row.length;j++){
-        const word=row[j],width=widths[j];
-        ctx.fillStyle=isFinished?'rgba(255,255,255,.40)':'#fff';
-        ctx.shadowColor='rgba(0,0,0,.8)';ctx.shadowBlur=12;
-        ctx.fillText(word.text,x,y);
-        if(isCurrent){
-          const exact=line.words?.[word.index],hasExact=Number.isFinite(exact?.start);
-          const from=hasExact?exact.start:line.t+(end-line.t)*word.index/words.length;
-          const to=hasExact
-            ? (Number.isFinite(exact.end)&&exact.end>from?exact.end:(line.words?.[word.index+1]?.start??end))
-            : line.t+(end-line.t)*(word.index+1)/words.length;
-          // One-letter sung words (especially "I" and "a") can be assigned
-          // near-zero acoustic spans. Light them at their detected onset and
-          // finish the reveal promptly instead of requiring an invisible sweep.
-          // This leaves all multi-letter words and global sync settings alone.
-          const tinyWord=/^[A-Za-z]$/.test(word.text.replace(/[“”"'.,!?]/g,''));
-          const revealStart=tinyWord?Math.max(line.t,from-.035):from;
-          const revealLength=tinyWord?.045:Math.max(.08,to-from);
-          const amount=Math.max(0,Math.min(1,(t-delay-revealStart)/revealLength));
-          if(amount>0){
-            ctx.save();ctx.beginPath();
-            ctx.rect(x-2,y-fontSize*.7,(width+4)*amount,fontSize*1.4);ctx.clip();
-            ctx.fillStyle=syncColor;ctx.shadowColor='rgba(177,149,255,.34)';ctx.shadowBlur=12;
-            ctx.fillText(word.text,x,y);ctx.restore();
-          }
-        }
-        x+=width+gap;
+    const middle=solo?368:rowY[p];
+    // Size the lead line (or, for an ad-lib-only line, the ad-lib itself).
+    const primary=onlyAdlib?side:main;
+    let fontSize=onlyAdlib?Math.round(52*.74):52,rows=null;
+    for(;fontSize>=16;fontSize-=2){
+      ctx.font='750 '+fontSize+'px Inter,Arial,sans-serif';
+      rows=lyricRows(ctx,primary,1100);
+      if(rows)break;
+    }
+    // Very long unbroken tokens: keep a single line rather than displaying
+    // a lonely last word in a narrow column.
+    if(!rows)rows=[primary];
+    const lead=fontSize*1.18;
+    let sideSize=0,sideRows=[];
+    if(!onlyAdlib&&side.length){
+      sideSize=Math.max(18,Math.round(fontSize*ADLIB_SCALE));
+      for(;sideSize>=14;sideSize-=1){
+        ctx.font='750 '+sideSize+'px Inter,Arial,sans-serif';
+        sideRows=wrap(ctx,side,1100);
+        if(sideRows.length<=1)break;
       }
+    }
+    const sideLead=sideSize*1.2;
+    // Keep the lead line on its usual row; ad-libs hang just underneath.
+    const firstY=middle-(rows.length-1)*lead/2;
+    for(let r=0;r<rows.length;r++)
+      drawRow(rows[r],firstY+r*lead,fontSize,line,words,end,isCurrent,isFinished,onlyAdlib);
+    if(sideRows.length){
+      const sideY=firstY+(rows.length-1)*lead+fontSize*.55+sideSize*.85;
+      for(let r=0;r<sideRows.length;r++)
+        drawRow(sideRows[r],sideY+r*sideLead,sideSize,line,words,end,isCurrent,isFinished,true);
     }
     ctx.restore();
   }

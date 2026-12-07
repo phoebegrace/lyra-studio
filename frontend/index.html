@@ -142,18 +142,23 @@ details p{font-size:12px;color:#81889b;line-height:1.55}
       <div class="sync-color-row">
         <div><label for="syncHighlightColor">Sung lyrics color</label><p>White = upcoming · Color = currently sung</p></div>
         <div class="sync-colors" role="group" aria-label="Choose sung lyrics highlight color">
-          <button type="button" class="sync-color-preset" data-sync-color="#c9b8ff" style="--swatch:#c9b8ff" aria-label="Lavender" aria-pressed="true"></button>
+          <button type="button" class="sync-color-preset" data-sync-color="#8b5cf6" style="--swatch:#8b5cf6" aria-label="Violet" aria-pressed="true"></button>
+          <button type="button" class="sync-color-preset" data-sync-color="#c9b8ff" style="--swatch:#c9b8ff" aria-label="Lavender" aria-pressed="false"></button>
           <button type="button" class="sync-color-preset" data-sync-color="#43e8ef" style="--swatch:#43e8ef" aria-label="Cyan" aria-pressed="false"></button>
           <button type="button" class="sync-color-preset" data-sync-color="#ffb84d" style="--swatch:#ffb84d" aria-label="Gold" aria-pressed="false"></button>
           <button type="button" class="sync-color-preset" data-sync-color="#ff6f9b" style="--swatch:#ff6f9b" aria-label="Pink" aria-pressed="false"></button>
-          <input id="syncHighlightColor" type="color" value="#c9b8ff" aria-label="Custom sung lyrics color">
+          <input id="syncHighlightColor" type="color" value="#8b5cf6" aria-label="Custom sung lyrics color">
         </div>
+      </div>
+      <div class="sync-color-row" style="margin-top:12px">
+        <div><label for="adlibHighlightColor">Ad-lib color</label><p>Words in (parentheses) show smaller, under the main line</p></div>
+        <div class="sync-colors"><input id="adlibHighlightColor" type="color" value="#ff8fc7" aria-label="Ad-lib highlight color"></div>
       </div>
       <div style="margin-top:12px">
         <label class="field" style="margin-top:12px">Sync color timing (seconds)
-          <input id="syncColorDelay" type="number" value="-0.08" step="0.05" min="-2" max="2" aria-describedby="syncDelayHelp">
+          <input id="syncColorDelay" type="number" value="-0.12" step="0.05" min="-2" max="2" aria-describedby="syncDelayHelp">
         </label>
-        <p class="detail" id="syncDelayHelp" style="margin-top:4px">The lyric highlight is now gently advanced by 0.08 seconds by default. Use +0.1 if the color is early, or a more negative value to start sooner. Only the highlight timing changes.</p>
+        <p class="detail" id="syncDelayHelp" style="margin-top:4px">The lyric highlight is gently advanced by 0.12 seconds by default, and each word fills in at most half a second so held notes stay snappy. Use +0.1 if the color is early, or a more negative value to start sooner. Only the highlight timing changes.</p>
       </div>
     </section>
   </div>
@@ -215,7 +220,7 @@ function render(){
     if(elapsed>9.7)demoOutroStartedAt=null;
   }
   LyraGalaxy.draw($('videoCanvas').getContext('2d',{alpha:false}),1280,720,visualTime,adjusted(),{
-    countdown:left,songTitle:$('songTitle').value.trim(),songSinger:$('songSinger').value.trim(),highlight:highlightInput.value,highlightDelay:Number($('syncColorDelay').value)||0,galaxyTime:performance.now()/1000,
+    countdown:left,songTitle:$('songTitle').value.trim(),songSinger:$('songSinger').value.trim(),highlight:highlightInput.value,adlibHighlight:$('adlibHighlightColor').value,highlightDelay:Number($('syncColorDelay').value)||0,galaxyTime:performance.now()/1000,
     duration:audio.duration||0
   });
   const current=audio.currentTime||0;
@@ -619,7 +624,7 @@ $('export').onclick=async()=>{
       const visualTime=exportEndedAt===null?(audio.currentTime||0):duration+(now-exportEndedAt)/1000;
       LyraGalaxy.draw(ctx,1280,720,visualTime,currentLines,{
         countdown:left,duration,songTitle:$('songTitle').value.trim(),songSinger:$('songSinger').value.trim(),
-        highlight:highlightInput.value,highlightDelay:Number($('syncColorDelay').value)||0,
+        highlight:highlightInput.value,adlibHighlight:$('adlibHighlightColor').value,highlightDelay:Number($('syncColorDelay').value)||0,
         galaxyTime:now/1000
       });
       if(!playStarted&&left<=0){
